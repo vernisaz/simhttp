@@ -86,6 +86,18 @@ address have to be different in the configurations.
 | max_response_size_kilo | number | max response size in kilobytes (0 no limit) | 0 |
 | max_request_size_kilo | number | max request size in kilobytes (0 no limit) | 0 |
 
+### Few notes about *mapping* entries
+| Mapping JSON attribute | Purpose | Default | Type |
+|------------|-----------|-------------|--------|
+| path | Web path of the entry | none | string |
+| CGI | The entry is processed as CGI script | false | bool |
+| translated | An actual local file system path, can be relative to the server starting directory | none | string |
+| WS-CGI | An entry is considered as Websocket endpoint, translated path must point an actual executable | false | bool |
+| ext | CGI script extension which will be processed by a specified engine | none | string |
+| engine | Used with `ext` and specifies an engine program, can be a path or just an engine name when can be found in PATH | none | string |
+| options | An array of env variables set when CGI is executing, a pseudo value `$IP` is replaced by local IP, and `$SCRIPT_FILE` by a path to the script | none | array |
+| headerless | It tells that CGI doesn't produce any headers and the server should take care of them | false | bool |
+
 ### Support of secure connections
 Currently the server doesn't support direct SSL/TLS connections. Use any reverse proxies like Nginx, Caddy, or Traefik for that.
 It gives also benefits to run the server from a regular user account.
