@@ -690,57 +690,58 @@ fn handle_connection(mut stream: &TcpStream, close_connection: bool) -> io::Resu
         }
         None
     };
+    match method.as_str() {
+        "GET" | "POST" => {
+            // eprintln!{"servicing {method} to {path_translated:?} {cgi} {websocket}"}
+            match path_translated {
+                Some(ref path_translated) if PathBuf::from(&path_translated).is_file() => {
+                    let path_translated = PathBuf::from(&path_translated);
+                    if cgi {
+                        let mut path_translated = path_translated.as_path().canonicalize().unwrap();
+                        if !path_translated.is_absolute() {
+                            path_translated = env::current_dir()?.join(path_translated)
+                        }
+                        if websocket {
+                            // https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API/Writing_WebSocket_servers
+                            // generate a respose first
+                            // it can be generate by WS CGI, but
+                            let cgi_env = cgi_env.unwrap();
+                            let key = &cgi_env.get("HTTP_SEC_WEBSOCKET_KEY").unwrap();
+                            let mut hasher = sha1::Sha1::new();
+                            let res =
+                                hasher.hash(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+                            //eprintln!{"ws command {path_translated:?}"}
+                            let mut load = Command::new(&path_translated)
+                                .stdout(Stdio::piped())
+                                .stdin(Stdio::piped())
+                                .stderr(Stdio::piped())
+                                .current_dir(path_translated.parent().unwrap())
+                                .env_clear() // can be a flag telling to purge system env or not
+                                .envs(cgi_env)
+                                .spawn()?;
 
-    if method == "GET" || method == "POST" {
-        // eprintln!{"servicing {method} to {path_translated:?} {cgi} {websocket}"}
-        match path_translated {
-            Some(ref path_translated) if PathBuf::from(&path_translated).is_file() => {
-                let path_translated = PathBuf::from(&path_translated);
-                if cgi {
-                    let mut path_translated = path_translated.as_path().canonicalize().unwrap();
-                    if !path_translated.is_absolute() {
-                        path_translated = env::current_dir()?.join(path_translated)
-                    }
-                    if websocket {
-                        // https://developer.mozilla.org/en-US/docs/Web/API/WebSockets_API/Writing_WebSocket_servers
-                        // generate a respose first
-                        // it can be generate by WS CGI, but
-                        let cgi_env = cgi_env.unwrap();
-                        let key = &cgi_env.get("HTTP_SEC_WEBSOCKET_KEY").unwrap();
-                        let mut hasher = sha1::Sha1::new();
-                        let res = hasher.hash(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
-                        //eprintln!{"ws command {path_translated:?}"}
-                        let mut load = Command::new(&path_translated)
-                            .stdout(Stdio::piped())
-                            .stdin(Stdio::piped())
-                            .stderr(Stdio::piped())
-                            .current_dir(path_translated.parent().unwrap())
-                            .env_clear() // can be a flag telling to purge system env or not
-                            .envs(cgi_env)
-                            .spawn()?;
-
-                        let res = simweb::base64_encode_with_padding(&res);
-                        let mes = response_message(101);
-                        let response = format!(
-                            "{protocol} 101 {mes}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {res}\r\n\r\n"
-                        );
-                        stream.write_all(response.as_bytes())?;
-                        // log
-                        LOGGER
+                            let res = simweb::base64_encode_with_padding(&res);
+                            let mes = response_message(101);
+                            let response = format!(
+                                "{protocol} 101 {mes}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {res}\r\n\r\n"
+                            );
+                            stream.write_all(response.as_bytes())?;
+                            // log
+                            LOGGER
                             .lock()
                             .unwrap()
                             .info(&format! {"{addr} -- [{:>10}] \"{request_line}\" 101 0",
                             SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()});
-                        let _ = stream.set_read_timeout(None);
-                        let mut reader_stream = stream; //.try_clone().unwrap();
-                        let mut stdin = load.stdin.take().unwrap(); // TODO can be no stdin endpoint just sending out some info, or for example file content
-                        let stderr = load.stderr.take().unwrap();
-                        let mut stdout = load.stdout.take().unwrap();
-                        let (send, recv) = mpsc::channel();
-                        let pong_resp = Arc::new(Mutex::new(0_u64));
-                        let shared_data_writer = Arc::clone(&pong_resp);
-                        thread::scope(|s| {
-                            s.spawn( || {
+                            let _ = stream.set_read_timeout(None);
+                            let mut reader_stream = stream; //.try_clone().unwrap();
+                            let mut stdin = load.stdin.take().unwrap(); // TODO can be no stdin endpoint just sending out some info, or for example file content
+                            let stderr = load.stderr.take().unwrap();
+                            let mut stdout = load.stdout.take().unwrap();
+                            let (send, recv) = mpsc::channel();
+                            let pong_resp = Arc::new(Mutex::new(0_u64));
+                            let shared_data_writer = Arc::clone(&pong_resp);
+                            thread::scope(|s| {
+                                s.spawn( || {
                                 let mut buffer = [0_u8;MAX_LINE_LEN];
                                 let mut reminder = 0_usize;
                                 'serv_ep: loop {
@@ -857,582 +858,597 @@ fn handle_connection(mut stream: &TcpStream, close_connection: bool) -> io::Resu
                                 load.kill().expect("command couldn't be killed"); 
                                 //eprintln!("need to terminate endpoint! Killed?");
                             });
-                            // stderr
-                            s.spawn(|| {
-                                let err = BufReader::new(stderr);
-                                err.lines().for_each(|line| {
-                                    LOGGER
-                                        .lock()
-                                        .unwrap()
-                                        .error(&format!("err: {}", line.unwrap()))
+                                // stderr
+                                s.spawn(|| {
+                                    let err = BufReader::new(stderr);
+                                    err.lines().for_each(|line| {
+                                        LOGGER
+                                            .lock()
+                                            .unwrap()
+                                            .error(&format!("err: {}", line.unwrap()))
+                                    });
                                 });
-                            });
-                            let mut heartbeat_stream = stream.try_clone().unwrap();
-                            let shared_data_reader = Arc::clone(&pong_resp);
-                            if *PING_INTERVAL.get().unwrap() > 0 {
-                                let _heartbeat_handle = s.spawn(move || {
-                                    let mut count = 0_u64;
-                                    // TODO write ping and check for receiving pong can be done in one heartbeat thread for all websockets
-                                    loop {
-                                        count += 1;
-                                        match heartbeat_stream.write_all(
-                                            encode_ping(&count.to_be_bytes()).unwrap().as_slice(),
-                                        ) {
-                                            Err(_) => break,
-                                            _ => heartbeat_stream.flush().unwrap(),
+                                let mut heartbeat_stream = stream.try_clone().unwrap();
+                                let shared_data_reader = Arc::clone(&pong_resp);
+                                if *PING_INTERVAL.get().unwrap() > 0 {
+                                    let _heartbeat_handle = s.spawn(move || {
+                                        let mut count = 0_u64;
+                                        // TODO write ping and check for receiving pong can be done in one heartbeat thread for all websockets
+                                        loop {
+                                            count += 1;
+                                            match heartbeat_stream.write_all(
+                                                encode_ping(&count.to_be_bytes())
+                                                    .unwrap()
+                                                    .as_slice(),
+                                            ) {
+                                                Err(_) => break,
+                                                _ => heartbeat_stream.flush().unwrap(),
+                                            }
+                                            if recv
+                                                .recv_timeout(Duration::from_secs(
+                                                    60 * PING_INTERVAL.get().unwrap(),
+                                                ))
+                                                .is_ok()
+                                            {
+                                                break; // Handle the interruption
+                                            }
+                                            // check if pong with count received
+                                            let data = shared_data_reader.lock().unwrap();
+                                            if count != *data {
+                                                debug!("no matching pong data, closing stream");
+                                                let _ = heartbeat_stream.shutdown(Shutdown::Both); // shutdown TCP stream
+                                                break;
+                                            }
+                                            drop(data);
                                         }
-                                        if recv
-                                            .recv_timeout(Duration::from_secs(
-                                                60 * PING_INTERVAL.get().unwrap(),
-                                            ))
-                                            .is_ok()
-                                        {
-                                            break; // Handle the interruption
-                                        }
-                                        // check if pong with count received
-                                        let data = shared_data_reader.lock().unwrap();
-                                        if count != *data {
-                                            debug!("no matching pong data, closing stream");
-                                            let _ = heartbeat_stream.shutdown(Shutdown::Both); // shutdown TCP stream
-                                            break;
-                                        }
-                                        drop(data);
-                                    }
-                                });
-                            }
-                            let mut writer_stream = stream;
-                            let mut buffer = [0_u8; MAX_LINE_LEN];
-                            while let Ok(len) = stdout.read(&mut buffer) {
-                                if len == 0
-                                    || writer_stream
-                                        .write_all(encode_block(&buffer[0..len]).as_slice())
-                                        .is_err()
-                                {
-                                    break;
+                                    });
                                 }
-                            }
-                            match writer_stream.write_all(&[0x88, 0]) {
-                                _ => (),
-                            }
-                            let _ = send.send(());
-                        });
-                        // TODO need a thread for stdout read loop
-                        load.wait().unwrap();
-                        return Err(Error::new(ErrorKind::BrokenPipe, "Websocket closed")); // force to close the connection and don't try to reuse
-                    }
-                    if let Some(ref mut cgi_env) = cgi_env
-                        && let Some(options) = env_ext
-                    {
-                        for (name, value) in options {
-                            cgi_env.insert(
-                                name,
-                                match value.as_str() {
-                                    "$SCRIPT_FILE" => path_translated.display().to_string(),
-                                    "$IP" => format!("{}", stream.local_addr().unwrap().ip()),
-                                    _ => value,
-                                },
-                            );
-                        }
-                    }
-                    let mut load = if let Some(wrapper) = wrapper {
-                        Command::new(wrapper)
-                            .stdout(Stdio::piped())
-                            .stdin(Stdio::piped())
-                            .stderr(Stdio::piped())
-                            //.arg(&path_translated) TODO provide a mechanism how script reaches the wrapper
-                            // TODO decide where current dir should point, currently the actuall script
-                            .current_dir(
-                                path_translated
-                                    .parent()
-                                    .ok_or(io::Error::other("No parent dir for CGI"))?,
-                            )
-                            .env_clear()
-                            .envs(cgi_env.unwrap())
-                            .spawn()?
-                    } else {
-                        Command::new(&path_translated)
-                            .stdout(Stdio::piped())
-                            .stdin(Stdio::piped())
-                            .stderr(Stdio::piped())
-                            .current_dir(
-                                path_translated
-                                    .parent()
-                                    .ok_or(io::Error::other("No parent dir for CGI"))?,
-                            )
-                            .env_clear()
-                            .envs(cgi_env.unwrap())
-                            .spawn()?
-                    };
-                    let _ = stream.set_read_timeout(None);
-                    if let Some(stderr) = load.stderr.take() {
-                        // a thread for consuming error
-                        thread::spawn(move || {
-                            let mut buf_reader = BufReader::with_capacity(DUMMY_CHUNK_LEN, stderr);
-                            let mut line = String::new();
-                            while let Ok(len) = buf_reader.read_line(&mut line)
-                                && len > 0
-                            {
-                                // probably limit line len by fn take(self, limit: u64) -> Take<Self>
-                                LOGGER.lock().unwrap().trace(&line); // maybe to do not lock for every line and do everything in batch?
-                                line.clear()
-                            }
-                        });
-                    }
-
-                    let stdout = load
-                        .stdout
-                        .take()
-                        .ok_or(io::Error::other("no stdout of CGI"))?;
-                    let mut out_stream = stream.try_clone()?;
-                    // a thread for sending CGI out to a browser
-                    let stdout_thread = thread::spawn(move || -> io::Result<()> {
-                        let mut buf_reader = BufReader::with_capacity(DUMMY_CHUNK_LEN, stdout);
-                        let mut try_process = || -> io::Result<()> {
-                            let mut line = String::with_capacity(DUMMY_CHUNK_LEN);
-                            let mut was_content_type = false;
-                            // process headers
-                            let mut code_num = 200;
-                            let mut headers = String::with_capacity(DUMMY_CHUNK_LEN);
-                            headers.push_str(&format!(
-                                "Date: {}\r\nServer: {VERSION}\r\n",
-                                http_format_time(SystemTime::now())
-                            ));
-                            if !no_headers {
-                                // status line
-                                if let Ok(len) = buf_reader.read_line(&mut line)
-                                    && len > 0
-                                    && let Some(rc) = line.pop()
-                                    && rc == '\n'
-                                // && let Some(rc) = line.pop()
-                                // && rc == '\r'
-                                {
-                                    if let Some(b) = line.as_bytes().last()
-                                        && *b == b'\r'
+                                let mut writer_stream = stream;
+                                let mut buffer = [0_u8; MAX_LINE_LEN];
+                                while let Ok(len) = stdout.read(&mut buffer) {
+                                    if len == 0
+                                        || writer_stream
+                                            .write_all(encode_block(&buffer[0..len]).as_slice())
+                                            .is_err()
                                     {
-                                        line.pop();
+                                        break;
                                     }
-                                    //eprintln!("good - {len} : {line}");
-                                } else {
-                                    // return error from the thread
-                                    return Err(io::Error::other(format!(
-                                        "empty line or improper line separator in {line}"
-                                    )));
                                 }
+                                match writer_stream.write_all(&[0x88, 0]) {
+                                    _ => (),
+                                }
+                                let _ = send.send(());
+                            });
+                            // TODO need a thread for stdout read loop
+                            load.wait().unwrap();
+                            return Err(Error::new(ErrorKind::BrokenPipe, "Websocket closed")); // force to close the connection and don't try to reuse
+                        }
+                        if let Some(ref mut cgi_env) = cgi_env
+                            && let Some(options) = env_ext
+                        {
+                            for (name, value) in options {
+                                cgi_env.insert(
+                                    name,
+                                    match value.as_str() {
+                                        "$SCRIPT_FILE" => path_translated.display().to_string(),
+                                        "$IP" => format!("{}", stream.local_addr().unwrap().ip()),
+                                        _ => value,
+                                    },
+                                );
+                            }
+                        }
+                        let mut load = if let Some(wrapper) = wrapper {
+                            Command::new(wrapper)
+                                .stdout(Stdio::piped())
+                                .stdin(Stdio::piped())
+                                .stderr(Stdio::piped())
+                                //.arg(&path_translated) TODO provide a mechanism how script reaches the wrapper
+                                // TODO decide where current dir should point, currently the actuall script
+                                .current_dir(
+                                    path_translated
+                                        .parent()
+                                        .ok_or(io::Error::other("No parent dir for CGI"))?,
+                                )
+                                .env_clear()
+                                .envs(cgi_env.unwrap())
+                                .spawn()?
+                        } else {
+                            Command::new(&path_translated)
+                                .stdout(Stdio::piped())
+                                .stdin(Stdio::piped())
+                                .stderr(Stdio::piped())
+                                .current_dir(
+                                    path_translated
+                                        .parent()
+                                        .ok_or(io::Error::other("No parent dir for CGI"))?,
+                                )
+                                .env_clear()
+                                .envs(cgi_env.unwrap())
+                                .spawn()?
+                        };
+                        let _ = stream.set_read_timeout(None);
+                        if let Some(stderr) = load.stderr.take() {
+                            // a thread for consuming error
+                            thread::spawn(move || {
+                                let mut buf_reader =
+                                    BufReader::with_capacity(DUMMY_CHUNK_LEN, stderr);
+                                let mut line = String::new();
+                                while let Ok(len) = buf_reader.read_line(&mut line)
+                                    && len > 0
+                                {
+                                    // probably limit line len by fn take(self, limit: u64) -> Take<Self>
+                                    LOGGER.lock().unwrap().trace(&line); // maybe to do not lock for every line and do everything in batch?
+                                    line.clear()
+                                }
+                            });
+                        }
 
-                                let mut status = if line.is_empty() {
-                                    // first line CGI out is empty
-                                    // it's error, but try to recover
-                                    format! {"{protocol} 200 OK\r\n"}
-                                } else if let Some((key, val)) = line.split_once(": ") {
-                                    let key = key.to_lowercase();
-                                    if key != "content-length" && key != "status" {
-                                        headers.push_str(&format! {"{line}\r\n"});
+                        let stdout = load
+                            .stdout
+                            .take()
+                            .ok_or(io::Error::other("no stdout of CGI"))?;
+                        let mut out_stream = stream.try_clone()?;
+                        // a thread for sending CGI out to a browser
+                        let stdout_thread = thread::spawn(move || -> io::Result<()> {
+                            let mut buf_reader = BufReader::with_capacity(DUMMY_CHUNK_LEN, stdout);
+                            let mut try_process = || -> io::Result<()> {
+                                let mut line = String::with_capacity(DUMMY_CHUNK_LEN);
+                                let mut was_content_type = false;
+                                // process headers
+                                let mut code_num = 200;
+                                let mut headers = String::with_capacity(DUMMY_CHUNK_LEN);
+                                headers.push_str(&format!(
+                                    "Date: {}\r\nServer: {VERSION}\r\n",
+                                    http_format_time(SystemTime::now())
+                                ));
+                                if !no_headers {
+                                    // status line
+                                    if let Ok(len) = buf_reader.read_line(&mut line)
+                                        && len > 0
+                                        && let Some(rc) = line.pop()
+                                        && rc == '\n'
+                                    // && let Some(rc) = line.pop()
+                                    // && rc == '\r'
+                                    {
+                                        if let Some(b) = line.as_bytes().last()
+                                            && *b == b'\r'
+                                        {
+                                            line.pop();
+                                        }
+                                        //eprintln!("good - {len} : {line}");
+                                    } else {
+                                        // return error from the thread
+                                        return Err(io::Error::other(format!(
+                                            "empty line or improper line separator in {line}"
+                                        )));
                                     }
-                                    if key == "content-type" {
-                                        was_content_type = true;
-                                    }
-                                    if key == "location" {
-                                        code_num = 302;
-                                        format! {"{protocol} 302 Found\r\n"}
-                                    } else if key == "status" {
-                                        if let Some((code, _)) = val.split_once(' ') {
-                                            code_num = code.parse::<u16>().unwrap_or(PARSE_NUM_ERR);
-                                            format! {"{protocol} {val}\r\n"}
+
+                                    let mut status = if line.is_empty() {
+                                        // first line CGI out is empty
+                                        // it's error, but try to recover
+                                        format! {"{protocol} 200 OK\r\n"}
+                                    } else if let Some((key, val)) = line.split_once(": ") {
+                                        let key = key.to_lowercase();
+                                        if key != "content-length" && key != "status" {
+                                            headers.push_str(&format! {"{line}\r\n"});
+                                        }
+                                        if key == "content-type" {
+                                            was_content_type = true;
+                                        }
+                                        if key == "location" {
+                                            code_num = 302;
+                                            format! {"{protocol} 302 Found\r\n"}
+                                        } else if key == "status" {
+                                            if let Some((code, _)) = val.split_once(' ') {
+                                                code_num =
+                                                    code.parse::<u16>().unwrap_or(PARSE_NUM_ERR);
+                                                format! {"{protocol} {val}\r\n"}
+                                            } else {
+                                                code_num =
+                                                    val.parse::<u16>().unwrap_or(PARSE_NUM_ERR);
+                                                let msg = response_message(code_num);
+                                                format! {"{protocol} {val} {msg}\r\n"}
+                                            }
                                         } else {
-                                            code_num = val.parse::<u16>().unwrap_or(PARSE_NUM_ERR);
-                                            let msg = response_message(code_num);
-                                            format! {"{protocol} {val} {msg}\r\n"}
+                                            format! {"{protocol} 200 OK\r\n"}
                                         }
                                     } else {
-                                        format! {"{protocol} 200 OK\r\n"}
-                                    }
-                                } else {
-                                    let (code, msg) = match line.split_once(' ') {
-                                        Some((code, msg)) => {
-                                            code_num = code.parse::<u16>().unwrap_or(PARSE_NUM_ERR);
-                                            (code.to_string(), msg.to_string())
-                                        }
-                                        None => {
-                                            code_num = line.parse::<u16>().unwrap_or(PARSE_NUM_ERR);
-                                            (
-                                                line.to_string(),
-                                                response_message(code_num).to_string(),
-                                            )
-                                        }
-                                    };
-                                    format! {"{protocol} {code} {msg}\r\n"}
-                                };
-                                if !line.is_empty() {
-                                    loop {
-                                        //while !line.is_empty() {
-                                        line.clear();
-                                        if let Ok(len) = buf_reader.read_line(&mut line)
-                                            && len > 0
-                                            && let Some(rc) = line.pop()
-                                            && rc == '\n'
-                                        // && let Some(rc) = line.pop()
-                                        // && rc == '\r'
-                                        {
-                                            if let Some(b) = line.as_bytes().last()
-                                                && *b == b'\r'
-                                            {
-                                                line.pop();
-                                            }
-                                        } else {
-                                            return Err(io::Error::other(format!(
-                                                "empty line or improper line separator in {line}"
-                                            )));
-                                        }
-                                        if line.is_empty() {
-                                            // the end of headers
-                                            break;
-                                        }
-                                        if let Some((key, val)) = line.split_once(": ") {
-                                            let key = key.to_lowercase();
-                                            if key == "location" {
-                                                code_num = 302;
-                                                status = format! {"{protocol} 302 Found\r\n"}
-                                            } else if key == "status"
-                                                && let Some((code, _)) = val.split_once(' ')
-                                            {
+                                        let (code, msg) = match line.split_once(' ') {
+                                            Some((code, msg)) => {
                                                 code_num =
-                                                    code.parse::<u16>().unwrap_or(PARSE_NUM_ERR); // should reject the request if status code unparsable
-                                                status = format! {"{protocol} {val}\r\n"}
-                                            } else if key == "content-type" {
-                                                was_content_type = true;
+                                                    code.parse::<u16>().unwrap_or(PARSE_NUM_ERR);
+                                                (code.to_string(), msg.to_string())
                                             }
-                                            if key != "content-length" && key != "status" {
-                                                headers.push_str(&format! {"{line}\r\n"})
+                                            None => {
+                                                code_num =
+                                                    line.parse::<u16>().unwrap_or(PARSE_NUM_ERR);
+                                                (
+                                                    line.to_string(),
+                                                    response_message(code_num).to_string(),
+                                                )
+                                            }
+                                        };
+                                        format! {"{protocol} {code} {msg}\r\n"}
+                                    };
+                                    if !line.is_empty() {
+                                        loop {
+                                            //while !line.is_empty() {
+                                            line.clear();
+                                            if let Ok(len) = buf_reader.read_line(&mut line)
+                                                && len > 0
+                                                && let Some(rc) = line.pop()
+                                                && rc == '\n'
+                                            // && let Some(rc) = line.pop()
+                                            // && rc == '\r'
+                                            {
+                                                if let Some(b) = line.as_bytes().last()
+                                                    && *b == b'\r'
+                                                {
+                                                    line.pop();
+                                                }
+                                            } else {
+                                                return Err(io::Error::other(format!(
+                                                    "empty line or improper line separator in {line}"
+                                                )));
+                                            }
+                                            if line.is_empty() {
+                                                // the end of headers
+                                                break;
+                                            }
+                                            if let Some((key, val)) = line.split_once(": ") {
+                                                let key = key.to_lowercase();
+                                                if key == "location" {
+                                                    code_num = 302;
+                                                    status = format! {"{protocol} 302 Found\r\n"}
+                                                } else if key == "status"
+                                                    && let Some((code, _)) = val.split_once(' ')
+                                                {
+                                                    code_num = code
+                                                        .parse::<u16>()
+                                                        .unwrap_or(PARSE_NUM_ERR); // should reject the request if status code unparsable
+                                                    status = format! {"{protocol} {val}\r\n"}
+                                                } else if key == "content-type" {
+                                                    was_content_type = true;
+                                                }
+                                                if key != "content-length" && key != "status" {
+                                                    headers.push_str(&format! {"{line}\r\n"})
+                                                }
+                                            }
+                                        }
+                                    }
+                                    out_stream.write_all(status.as_bytes())?;
+                                    if !was_content_type {
+                                        headers.push_str("Content-Type: text/html\r\n")
+                                    }
+                                } else {
+                                    // no headers
+                                    let status = format! {"{protocol} 200 Ok\r\n"};
+                                    out_stream.write_all(status.as_bytes())?;
+                                    let text_html = TYPE_PLAIN.to_string();
+                                    let content_type =
+                                        if let Some(ext) = path_translated.extension() {
+                                            MIME.get()
+                                                .unwrap()
+                                                .get(ext.to_str().unwrap())
+                                                .unwrap_or(&text_html)
+                                        } else {
+                                            &text_html
+                                        };
+                                    headers.push_str(&format!("Content-Type: {content_type}\r\n"))
+                                }
+                                let (keep_alive_time, max) = *KEEPALIVE.get().unwrap();
+                                if keep_alive_time > 0 && !close_connection {
+                                    let max_str = if max > 0 {
+                                        format!(", max={max}")
+                                    } else {
+                                        "".to_string()
+                                    };
+                                    headers.push_str(&format!("Connection: Keep-Alive\r\nKeep-Alive: timeout={keep_alive_time}{max_str}\r\n"))
+                                } else {
+                                    headers.push_str("Connection: close\r\n");
+                                }
+                                //eprintln!("headers - {headers}");
+                                out_stream.write_all(headers.as_bytes())?;
+                                let mut written = 0;
+                                // read until chunk size
+                                let (_, resp_size, chunk_size) = SIZING_CONSTRAINS.get().unwrap();
+                                #[allow(unused_labels)]
+                                'chunked: {
+                                    if *chunk_size > 0 {
+                                        let mut buffer = vec![0_u8; *chunk_size];
+                                        // use flate2 for streaming/chunked big files
+                                        #[cfg(feature = "gzip")]
+                                        let mut len = 0;
+                                        #[cfg(feature = "gzip")]
+                                        let mut backup_buffer = vec![];
+                                        #[cfg(not(feature = "gzip"))]
+                                        let backup_buffer = vec![];
+                                        #[cfg(feature = "gzip")]
+                                        if gzip_allowed {
+                                            len = buf_reader.read(&mut buffer)?;
+                                            if len as u64 > GZIP_LOW_BOUNDARY_THRESHOLD {
+                                                // worth to try gzip
+                                                backup_buffer = buffer[..len].to_vec();
+                                                len = buf_reader.read(&mut buffer)?;
+                                                if len == 0 {
+                                                    // no more chunks
+                                                    write!(
+                                                        out_stream,
+                                                        "Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n"
+                                                    )?;
+                                                    let mut compressor =
+                                                        Compressor::new(CompressionLvl::default());
+                                                    let max_sz = compressor
+                                                        .gzip_compress_bound(backup_buffer.len());
+                                                    let mut compressed_data = vec![0; max_sz];
+                                                    let actual_sz = compressor
+                                                        .gzip_compress(
+                                                            &backup_buffer,
+                                                            &mut compressed_data,
+                                                        )
+                                                        .map_err(|e| {
+                                                            Error::other(format!("can't gzip {e}"))
+                                                        })?;
+                                                    compressed_data.resize(actual_sz, 0);
+                                                    write!(out_stream, "{actual_sz:x}\r\n")?;
+                                                    out_stream.write_all(&compressed_data)?;
+                                                    write!(out_stream, "\r\n0\r\n\r\n")?;
+                                                    //eprintln!("written gzip of {} in {actual_sz}", backup_buffer.len());
+                                                    out_stream.flush()?;
+                                                    break 'chunked;
+                                                }
+                                            }
+                                        }
+                                        write!(out_stream, "Transfer-Encoding: chunked\r\n\r\n")?;
+                                        // write chunk backup_buffer
+                                        if !backup_buffer.is_empty() {
+                                            write!(out_stream, "{:x}\r\n", backup_buffer.len())?;
+                                            out_stream.write_all(&backup_buffer)?;
+                                            write!(out_stream, "\r\n")?;
+                                        }
+                                        if len > 0 {
+                                            write!(out_stream, "{len:x}\r\n")?;
+                                            out_stream.write_all(&buffer[..len])?;
+                                            write!(out_stream, "\r\n")?;
+                                        }
+
+                                        while let Ok(len) = buf_reader.read(&mut buffer)
+                                            && len > 0
+                                        {
+                                            if *resp_size > 0 && *resp_size < written {
+                                                continue; // max len reached
+                                            }
+                                            write!(out_stream, "{len:x}\r\n")?;
+                                            out_stream.write_all(&buffer[..len])?;
+                                            write!(out_stream, "\r\n")?;
+                                        }
+                                        write!(out_stream, "0\r\n\r\n")?;
+                                        // there is a possibilty to push out extra headers
+                                        out_stream.flush()?
+                                    } else {
+                                        let mut buffer = Vec::with_capacity(DUMMY_CHUNK_LEN);
+                                        buf_reader.read_to_end(&mut buffer)?;
+                                        written = buffer.len() as u64; // why not content-length ?
+                                        #[cfg(feature = "gzip")]
+                                        if gzip_allowed && written > GZIP_LOW_BOUNDARY_THRESHOLD {
+                                            let mut compressor =
+                                                Compressor::new(CompressionLvl::default());
+                                            let max_sz =
+                                                compressor.gzip_compress_bound(buffer.len());
+                                            let mut compressed_data = vec![0; max_sz];
+                                            let actual_sz = compressor
+                                                .gzip_compress(&buffer, &mut compressed_data)
+                                                .map_err(|e| {
+                                                    Error::other(format!("can't gzip {e}"))
+                                                })?;
+                                            compressed_data.resize(actual_sz, 0);
+                                            write!(
+                                                out_stream,
+                                                "Content-Encoding: gzip\r\nContent-Length: {actual_sz}\r\n\r\n"
+                                            )?;
+                                            out_stream.write_all(&compressed_data)?;
+                                        } else {
+                                            out_stream.write_all(
+                                                format! {"Content-Length: {written}\r\n\r\n"}
+                                                    .as_bytes(),
+                                            )?;
+                                            if written > 0 {
+                                                out_stream.write_all(&buffer)?;
+                                                out_stream.flush()?;
+                                            }
+                                        }
+                                        #[cfg(not(feature = "gzip"))]
+                                        {
+                                            out_stream.write_all(
+                                                format! {"Content-Length: {written}\r\n\r\n"}
+                                                    .as_bytes(),
+                                            )?;
+                                            if written > 0 {
+                                                out_stream.write_all(&buffer)?;
+                                                out_stream.flush()?;
                                             }
                                         }
                                     }
                                 }
-                                out_stream.write_all(status.as_bytes())?;
-                                if !was_content_type {
-                                    headers.push_str("Content-Type: text/html\r\n")
-                                }
+                                Ok(LOGGER.lock().unwrap().info(&format!{"{addr} -- [{:>10}] \"{request_line}\" {code_num} {}",
+                       SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(), written}))
+                            };
+                            if let Err(err) = try_process() {
+                                // maybe consume remaining content from
+                                let mut buffer = vec![0_u8; DUMMY_CHUNK_LEN];
+                                while let Ok(len) = buf_reader.read(&mut buffer)
+                                    && len > 0
+                                // read all remaining data of the process
+                                {}
+
+                                Err(err)
                             } else {
-                                // no headers
-                                let status = format! {"{protocol} 200 Ok\r\n"};
-                                out_stream.write_all(status.as_bytes())?;
-                                let text_html = TYPE_PLAIN.to_string();
-                                let content_type = if let Some(ext) = path_translated.extension() {
-                                    MIME.get()
-                                        .unwrap()
-                                        .get(ext.to_str().unwrap())
-                                        .unwrap_or(&text_html)
-                                } else {
-                                    &text_html
-                                };
-                                headers.push_str(&format!("Content-Type: {content_type}\r\n"))
+                                Ok(())
                             }
+                        });
+                        if let Some(mut stdin) = load.stdin.take() {
+                            match extra {
+                                BufType::Buf(extra) => stdin.write_all(&extra)?,
+                                BufType::BufReader((mut in_reader, len)) => {
+                                    let mut buffer = vec![0u8; DUMMY_CHUNK_LEN];
+                                    let mut processed_len = len;
+
+                                    while processed_len > 0 {
+                                        let op_len = if processed_len < DUMMY_CHUNK_LEN as u64 {
+                                            in_reader.read(&mut buffer[..processed_len as usize])?
+                                        } else {
+                                            in_reader.read(&mut buffer)?
+                                        };
+                                        stdin.write_all(&buffer[..op_len])?;
+                                        processed_len -= op_len as u64
+                                    }
+                                }
+                                BufType::None => (),
+                            }
+                        }
+                        load.wait().unwrap();
+                        if let Err(err) = stdout_thread.join() {
+                            return Err(io::Error::other(format!("{err:?}")));
+                        }
+                    } else {
+                        let metadata = fs::metadata(&path_translated)?;
+                        let modified = metadata.modified()?;
+                        if since > 0
+                            && modified
+                                .duration_since(SystemTime::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_secs()
+                                < since
+                        {
+                            let response =
+                                format!("{protocol} 304 {}\r\n\r\n", response_message(304));
+                            stream.write_all(response.as_bytes())?;
+                            // log
+                            LOGGER
+                            .lock()
+                            .unwrap()
+                            .info(&format! {"{addr} -- [{:>10}] \"{request_line}\" 304 0",
+                            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()});
+                            return Ok(());
+                        }
+                        let mut f = File::open(&path_translated)?;
+
+                        let c_type = if let Some(ext) = path_translated.extension() {
+                            MIME.get()
+                                .unwrap()
+                                .get(ext.to_str().unwrap())
+                                .map_or("octet-stream", |e| e)
+                        } else {
+                            "octet-stream"
+                        };
+                        let (_, resp_size, chunk_size) = SIZING_CONSTRAINS.get().unwrap();
+                        let length = metadata.len();
+                        if *resp_size > 0 && length > *resp_size {
+                            report_error(500, &request_line, stream)?
+                        } else {
                             let (keep_alive_time, max) = *KEEPALIVE.get().unwrap();
-                            if keep_alive_time > 0 && !close_connection {
+                            let keep_alive = if !close_connection && keep_alive_time > 0 {
                                 let max_str = if max > 0 {
                                     format!(", max={max}")
                                 } else {
                                     "".to_string()
                                 };
-                                headers.push_str(&format!("Connection: Keep-Alive\r\nKeep-Alive: timeout={keep_alive_time}{max_str}\r\n"))
+                                &format!(
+                                    "Connection: Keep-Alive\r\nKeep-Alive: timeout={keep_alive_time}{max_str}\r\n"
+                                )
                             } else {
-                                headers.push_str("Connection: close\r\n");
-                            }
-                            //eprintln!("headers - {headers}");
-                            out_stream.write_all(headers.as_bytes())?;
-                            let mut written = 0;
-                            // read until chunk size
-                            let (_, resp_size, chunk_size) = SIZING_CONSTRAINS.get().unwrap();
-                            #[allow(unused_labels)]
-                            'chunked: {
-                                if *chunk_size > 0 {
-                                    let mut buffer = vec![0_u8; *chunk_size];
-                                    // use flate2 for streaming/chunked big files
-                                    #[cfg(feature = "gzip")]
-                                    let mut len = 0;
-                                    #[cfg(feature = "gzip")]
-                                    let mut backup_buffer = vec![];
-                                    #[cfg(not(feature = "gzip"))]
-                                    let backup_buffer = vec![];
-                                    #[cfg(feature = "gzip")]
-                                    if gzip_allowed {
-                                        len = buf_reader.read(&mut buffer)?;
-                                        if len as u64 > GZIP_LOW_BOUNDARY_THRESHOLD {
-                                            // worth to try gzip
-                                            backup_buffer = buffer[..len].to_vec();
-                                            len = buf_reader.read(&mut buffer)?;
-                                            if len == 0 {
-                                                // no more chunks
-                                                write!(
-                                                    out_stream,
-                                                    "Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n"
-                                                )?;
-                                                let mut compressor =
-                                                    Compressor::new(CompressionLvl::default());
-                                                let max_sz = compressor
-                                                    .gzip_compress_bound(backup_buffer.len());
-                                                let mut compressed_data = vec![0; max_sz];
-                                                let actual_sz = compressor
-                                                    .gzip_compress(
-                                                        &backup_buffer,
-                                                        &mut compressed_data,
-                                                    )
-                                                    .map_err(|e| {
-                                                        Error::other(format!("can't gzip {e}"))
-                                                    })?;
-                                                compressed_data.resize(actual_sz, 0);
-                                                write!(out_stream, "{actual_sz:x}\r\n")?;
-                                                out_stream.write_all(&compressed_data)?;
-                                                write!(out_stream, "\r\n0\r\n\r\n")?;
-                                                //eprintln!("written gzip of {} in {actual_sz}", backup_buffer.len());
-                                                out_stream.flush()?;
-                                                break 'chunked;
-                                            }
-                                        }
-                                    }
-                                    write!(out_stream, "Transfer-Encoding: chunked\r\n\r\n")?;
-                                    // write chunk backup_buffer
-                                    if !backup_buffer.is_empty() {
-                                        write!(out_stream, "{:x}\r\n", backup_buffer.len())?;
-                                        out_stream.write_all(&backup_buffer)?;
-                                        write!(out_stream, "\r\n")?;
-                                    }
-                                    if len > 0 {
-                                        write!(out_stream, "{len:x}\r\n")?;
-                                        out_stream.write_all(&buffer[..len])?;
-                                        write!(out_stream, "\r\n")?;
-                                    }
-
-                                    while let Ok(len) = buf_reader.read(&mut buffer)
-                                        && len > 0
-                                    {
-                                        if *resp_size > 0 && *resp_size < written {
-                                            continue; // max len reached
-                                        }
-                                        write!(out_stream, "{len:x}\r\n")?;
-                                        out_stream.write_all(&buffer[..len])?;
-                                        write!(out_stream, "\r\n")?;
-                                    }
-                                    write!(out_stream, "0\r\n\r\n")?;
-                                    // there is a possibilty to push out extra headers
-                                    out_stream.flush()?
-                                } else {
-                                    let mut buffer = Vec::with_capacity(DUMMY_CHUNK_LEN);
-                                    buf_reader.read_to_end(&mut buffer)?;
-                                    written = buffer.len() as u64; // why not content-length ?
-                                    #[cfg(feature = "gzip")]
-                                    if gzip_allowed && written > GZIP_LOW_BOUNDARY_THRESHOLD {
-                                        let mut compressor =
-                                            Compressor::new(CompressionLvl::default());
-                                        let max_sz = compressor.gzip_compress_bound(buffer.len());
-                                        let mut compressed_data = vec![0; max_sz];
-                                        let actual_sz = compressor
-                                            .gzip_compress(&buffer, &mut compressed_data)
-                                            .map_err(|e| Error::other(format!("can't gzip {e}")))?;
-                                        compressed_data.resize(actual_sz, 0);
-                                        write!(
-                                            out_stream,
-                                            "Content-Encoding: gzip\r\nContent-Length: {actual_sz}\r\n\r\n"
-                                        )?;
-                                        out_stream.write_all(&compressed_data)?;
-                                    } else {
-                                        out_stream.write_all(
-                                            format! {"Content-Length: {written}\r\n\r\n"}
-                                                .as_bytes(),
-                                        )?;
-                                        if written > 0 {
-                                            out_stream.write_all(&buffer)?;
-                                            out_stream.flush()?;
-                                        }
-                                    }
-                                    #[cfg(not(feature = "gzip"))]
-                                    {
-                                        out_stream.write_all(
-                                            format! {"Content-Length: {written}\r\n\r\n"}
-                                                .as_bytes(),
-                                        )?;
-                                        if written > 0 {
-                                            out_stream.write_all(&buffer)?;
-                                            out_stream.flush()?;
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(LOGGER.lock().unwrap().info(&format!{"{addr} -- [{:>10}] \"{request_line}\" {code_num} {}",
-                       SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis(), written}))
-                        };
-                        if let Err(err) = try_process() {
-                            // maybe consume remaining content from
-                            let mut buffer = vec![0_u8; DUMMY_CHUNK_LEN];
-                            while let Ok(len) = buf_reader.read(&mut buffer)
-                                && len > 0
-                            // read all remaining data of the process
-                            {}
-
-                            Err(err)
-                        } else {
-                            Ok(())
-                        }
-                    });
-                    if let Some(mut stdin) = load.stdin.take() {
-                        match extra {
-                            BufType::Buf(extra) => stdin.write_all(&extra)?,
-                            BufType::BufReader((mut in_reader, len)) => {
-                                let mut buffer = vec![0u8; DUMMY_CHUNK_LEN];
-                                let mut processed_len = len;
-
-                                while processed_len > 0 {
-                                    let op_len = if processed_len < DUMMY_CHUNK_LEN as u64 {
-                                        in_reader.read(&mut buffer[..processed_len as usize])?
-                                    } else {
-                                        in_reader.read(&mut buffer)?
-                                    };
-                                    stdin.write_all(&buffer[..op_len])?;
-                                    processed_len -= op_len as u64
-                                }
-                            }
-                            BufType::None => (),
-                        }
-                    }
-                    load.wait().unwrap();
-                    if let Err(err) = stdout_thread.join() {
-                        return Err(io::Error::other(format!("{err:?}")));
-                    }
-                } else {
-                    let metadata = fs::metadata(&path_translated)?;
-                    let modified = metadata.modified()?;
-                    if since > 0
-                        && modified
-                            .duration_since(SystemTime::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                            < since
-                    {
-                        let response = format!("{protocol} 304 {}\r\n\r\n", response_message(304));
-                        stream.write_all(response.as_bytes())?;
-                        // log
-                        LOGGER
-                            .lock()
-                            .unwrap()
-                            .info(&format! {"{addr} -- [{:>10}] \"{request_line}\" 304 0",
-                            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()});
-                        return Ok(());
-                    }
-                    let mut f = File::open(&path_translated)?;
-
-                    let c_type = if let Some(ext) = path_translated.extension() {
-                        MIME.get()
-                            .unwrap()
-                            .get(ext.to_str().unwrap())
-                            .map_or("octet-stream", |e| e)
-                    } else {
-                        "octet-stream"
-                    };
-                    let (_, resp_size, chunk_size) = SIZING_CONSTRAINS.get().unwrap();
-                    let length = metadata.len();
-                    if *resp_size > 0 && length > *resp_size {
-                        report_error(500, &request_line, stream)?
-                    } else {
-                        let (keep_alive_time, max) = *KEEPALIVE.get().unwrap();
-                        let keep_alive = if !close_connection && keep_alive_time > 0 {
-                            let max_str = if max > 0 {
-                                format!(", max={max}")
-                            } else {
-                                "".to_string()
+                                "Connection: close\r\n"
                             };
-                            &format!(
-                                "Connection: Keep-Alive\r\nKeep-Alive: timeout={keep_alive_time}{max_str}\r\n"
-                            )
-                        } else {
-                            "Connection: close\r\n"
-                        };
-                        let time = http_format_time(modified);
-                        #[cfg(feature = "gzip")]
-                        let response = if gzip_allowed
-                            && (*chunk_size == 0 || *chunk_size > length as usize)
-                            && length > GZIP_LOW_BOUNDARY_THRESHOLD
-                        {
-                            // Note that headers are not finished here, because content length will be calculated after compression
-                            format!(
-                                "{protocol} 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: {c_type}\r\nLast-modified: {time}\r\n{keep_alive}Date: {}\r\nServer: {VERSION}\r\n",
-                                http_format_time(SystemTime::now()),
-                            )
-                        } else {
-                            format!(
+                            let time = http_format_time(modified);
+                            #[cfg(feature = "gzip")]
+                            let response = if gzip_allowed
+                                && (*chunk_size == 0 || *chunk_size > length as usize)
+                                && length > GZIP_LOW_BOUNDARY_THRESHOLD
+                            {
+                                // Note that headers are not finished here, because content length will be calculated after compression
+                                format!(
+                                    "{protocol} 200 OK\r\nContent-Encoding: gzip\r\nContent-Type: {c_type}\r\nLast-modified: {time}\r\n{keep_alive}Date: {}\r\nServer: {VERSION}\r\n",
+                                    http_format_time(SystemTime::now()),
+                                )
+                            } else {
+                                format!(
+                                    "{protocol} 200 OK\r\nContent-Length: {length}\r\nContent-Type: {c_type}\r\nLast-modified: {time}\r\n{keep_alive}Date: {}\r\nServer: {VERSION}\r\n\r\n",
+                                    http_format_time(SystemTime::now()),
+                                )
+                            };
+                            #[cfg(not(feature = "gzip"))]
+                            let response = format!(
                                 "{protocol} 200 OK\r\nContent-Length: {length}\r\nContent-Type: {c_type}\r\nLast-modified: {time}\r\n{keep_alive}Date: {}\r\nServer: {VERSION}\r\n\r\n",
                                 http_format_time(SystemTime::now()),
-                            )
-                        };
-                        #[cfg(not(feature = "gzip"))]
-                        let response = format!(
-                            "{protocol} 200 OK\r\nContent-Length: {length}\r\nContent-Type: {c_type}\r\nLast-modified: {time}\r\n{keep_alive}Date: {}\r\nServer: {VERSION}\r\n\r\n",
-                            http_format_time(SystemTime::now()),
-                        );
-                        //debug!("response {response} ");
-                        stream.write_all(response.as_bytes())?;
+                            );
+                            //debug!("response {response} ");
+                            stream.write_all(response.as_bytes())?;
 
-                        if *chunk_size > 0 && length > *chunk_size as u64 {
-                            let num_chunks = len / *chunk_size;
-                            let reminder = len % *chunk_size;
+                            if *chunk_size > 0 && length > *chunk_size as u64 {
+                                let num_chunks = len / *chunk_size;
+                                let reminder = len % *chunk_size;
 
-                            let mut buffer = Vec::with_capacity(*chunk_size); // vec![0_u8; *chunk_size];
-                            for _ in 0..num_chunks {
-                                f.read_exact(&mut buffer)?;
-                                stream.write_all(&buffer)?;
-                            }
-                            let remain_buffer = &mut buffer[..reminder];
-                            f.read_exact(remain_buffer)?;
-                            stream.write_all(remain_buffer)?;
-                        } else {
-                            #[cfg(feature = "gzip")]
-                            if gzip_allowed && length > GZIP_LOW_BOUNDARY_THRESHOLD {
-                                let mut buffer = Vec::with_capacity(length as usize);
-                                // read the whole file
-                                f.read_to_end(&mut buffer)?;
-                                let mut compressor = Compressor::new(CompressionLvl::default());
-                                let max_sz = compressor.gzip_compress_bound(buffer.len());
-                                let mut compressed_data = vec![0; max_sz];
-                                let actual_sz = compressor
-                                    .gzip_compress(&buffer, &mut compressed_data)
-                                    .map_err(|e| Error::other(format!("can't gzip {e}")))?;
-                                compressed_data.resize(actual_sz, 0);
-                                // add length header now
-                                write!(
-                                    stream,
-                                    "Content-Length: {}\r\n\r\n",
-                                    compressed_data.len()
-                                )?;
-                                stream.write_all(&compressed_data)?;
-                            //debug!("compressed to {actual_sz}")
+                                let mut buffer = Vec::with_capacity(*chunk_size); // vec![0_u8; *chunk_size];
+                                for _ in 0..num_chunks {
+                                    f.read_exact(&mut buffer)?;
+                                    stream.write_all(&buffer)?;
+                                }
+                                let remain_buffer = &mut buffer[..reminder];
+                                f.read_exact(remain_buffer)?;
+                                stream.write_all(remain_buffer)?;
                             } else {
-                                let mut buffer = Vec::with_capacity(length as usize);
-                                // read the whole file
-                                f.read_to_end(&mut buffer)?;
-                                stream.write_all(&buffer)?;
+                                #[cfg(feature = "gzip")]
+                                if gzip_allowed && length > GZIP_LOW_BOUNDARY_THRESHOLD {
+                                    let mut buffer = Vec::with_capacity(length as usize);
+                                    // read the whole file
+                                    f.read_to_end(&mut buffer)?;
+                                    let mut compressor = Compressor::new(CompressionLvl::default());
+                                    let max_sz = compressor.gzip_compress_bound(buffer.len());
+                                    let mut compressed_data = vec![0; max_sz];
+                                    let actual_sz = compressor
+                                        .gzip_compress(&buffer, &mut compressed_data)
+                                        .map_err(|e| Error::other(format!("can't gzip {e}")))?;
+                                    compressed_data.resize(actual_sz, 0);
+                                    // add length header now
+                                    write!(
+                                        stream,
+                                        "Content-Length: {}\r\n\r\n",
+                                        compressed_data.len()
+                                    )?;
+                                    stream.write_all(&compressed_data)?;
+                                //debug!("compressed to {actual_sz}")
+                                } else {
+                                    let mut buffer = Vec::with_capacity(length as usize);
+                                    // read the whole file
+                                    f.read_to_end(&mut buffer)?;
+                                    stream.write_all(&buffer)?;
+                                }
+                                #[cfg(not(feature = "gzip"))]
+                                {
+                                    let mut buffer = Vec::with_capacity(length as usize);
+                                    // read the whole file
+                                    f.read_to_end(&mut buffer)?;
+                                    stream.write_all(&buffer)?;
+                                }
                             }
-                            #[cfg(not(feature = "gzip"))]
-                            {
-                                let mut buffer = Vec::with_capacity(length as usize);
-                                // read the whole file
-                                f.read_to_end(&mut buffer)?;
-                                stream.write_all(&buffer)?;
-                            }
-                        }
-                        // log
-                        LOGGER.lock().unwrap().info(
+                            // log
+                            LOGGER.lock().unwrap().info(
                         &format! {"{addr} -- [{:>10}] \"{request_line}\" 200 {length}",
                         SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()},
                     )
+                        }
                     }
                 }
+                _ => report_error(404, &request_line, stream)?,
             }
-            _ => report_error(404, &request_line, stream)?,
         }
-    } else {
-        // PUT DELETE HEAD TRACE OPTIONS PATCH CONNECT
-        // unsupported method
-        report_error(405, &request_line, stream)?
+        "HEAD" => report_error(405, &request_line, stream)?,
+        _ => {
+            // PUT DELETE TRACE OPTIONS PATCH CONNECT
+            // unsupported method
+            report_error(405, &request_line, stream)?
+        }
     }
-
     if close {
         Err(Error::other("requested close"))
     } else {
