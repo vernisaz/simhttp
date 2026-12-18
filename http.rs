@@ -691,7 +691,7 @@ fn handle_connection(mut stream: &TcpStream, close_connection: bool) -> io::Resu
         None
     };
     match method.as_str() {
-        "GET" | "POST" => {
+        "GET" | "POST" | "HEAD" => {
             // eprintln!{"servicing {method} to {path_translated:?} {cgi} {websocket}"}
             match path_translated {
                 Some(ref path_translated) if PathBuf::from(&path_translated).is_file() => {
@@ -1150,6 +1150,18 @@ fn handle_connection(mut stream: &TcpStream, close_connection: bool) -> io::Resu
                                 //eprintln!("headers - {headers}");
                                 out_stream.write_all(headers.as_bytes())?;
                                 let mut written = 0;
+                                // if HEAD just read possible data but never send it further
+                                if method == "HEAD" {
+                                    written = io::copy(&mut buf_reader, &mut io::sink())?;
+                                    out_stream.write_all(
+                                        format! {"Content-Length: {written}\r\n\r\n"}.as_bytes(),
+                                    )?;
+                                    return if close {
+                                        Err(Error::other("requested close"))
+                                    } else {
+                                        Ok(())
+                                    };
+                                }
                                 // read until chunk size
                                 let (_, resp_size, chunk_size) = SIZING_CONSTRAINS.get().unwrap();
                                 #[allow(unused_labels)]
@@ -1442,9 +1454,9 @@ fn handle_connection(mut stream: &TcpStream, close_connection: bool) -> io::Resu
                 _ => report_error(404, &request_line, stream)?,
             }
         }
-        "HEAD" => report_error(405, &request_line, stream)?,
+        "PUT" => report_error(405, &request_line, stream)?,
         _ => {
-            // PUT DELETE TRACE OPTIONS PATCH CONNECT
+            // DELETE TRACE OPTIONS PATCH CONNECT
             // unsupported method
             report_error(405, &request_line, stream)?
         }
