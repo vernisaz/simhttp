@@ -5,8 +5,8 @@ crate_dir=..${~/~}crates
 comp opts=[]
 gzip=true
 
-version=1.31
-set_env(VERSION,SimHTTP/${version}b85)
+version=1.32
+set_env(VERSION,SimHTTP/${version}b87)
 
 if {
 	eq(${~os~},windows)
